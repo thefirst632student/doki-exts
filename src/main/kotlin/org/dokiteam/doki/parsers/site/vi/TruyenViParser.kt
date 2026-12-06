@@ -193,13 +193,14 @@ internal class TruyenViParser(context: MangaLoaderContext) :
 
         return distinct.entries.mapIndexed { index, (path, element) ->
             val date = element.closest("tr")?.selectFirst("time[datetime], time[title]")
-            val number = parseChapterNumber(path, parentPath, element.text())
+            val title = element.attrOrNull("title") ?: element.textOrNull()
+            val number = parseChapterNumber(path, parentPath, title.orEmpty())
                 ?: (distinct.size - index).toFloat()
             MangaChapter(
                 id = generateUid(path),
-                title = element.attrOrNull("title") ?: element.textOrNull(),
+                title = title,
                 number = number,
-                volume = 0,
+                volume = parseVolumeNumber(path, parentPath, title.orEmpty()),
                 url = path,
                 scanlator = null,
                 uploadDate = parseUploadDate(date?.attrOrNull("datetime", "title")),
@@ -271,20 +272,88 @@ internal class TruyenViParser(context: MangaLoaderContext) :
         return if (path.startsWith("/truyen/")) path.trimEnd('/') + '/' else null
     }
 
-    private fun parseChapterNumber(url: String, parentPath: String, title: String): Float? {
+    private fun chapterRemainder(url: String, parentPath: String): String {
         val chapterSlug = url.trimEnd('/').substringAfterLast('/')
         val mangaSlug = parentPath.trimEnd('/').substringAfterLast('/')
-        // Chapter titles may omit "Chapter" or "Chương" altogether. The
-        // number appears immediately after the manga slug in the chapter URL.
-        val remainder = chapterSlug.removePrefix("$mangaSlug-")
-        CHAPTER_PREFIX.find(remainder)?.let { return it.groupValues[1].toFloatOrNull() }
-        LEADING_NUMBER.find(remainder)?.let { match ->
-            val decimal = match.groupValues[2].ifEmpty { match.groupValues[3] }
-            val number = match.groupValues[1] + if (decimal.isEmpty()) "" else ".$decimal"
-            return number.toFloatOrNull()
+        return chapterSlug.removePrefix("$mangaSlug-")
+    }
+
+    private fun parseChapterNumber(url: String, parentPath: String, title: String): Float? {
+        val remainder = chapterRemainder(url, parentPath)
+        // Interpret numbers only in the chapter-specific part of the URL. Do
+        // not require a known chapter prefix (ch/c/t/ep/etc. are arbitrary).
+        val oneshot = ONESHOT.containsMatchIn(remainder)
+        if (!oneshot) {
+            LEADING_NUMBER.find(remainder)?.let { match ->
+                val decimal = match.groupValues[2].ifEmpty { match.groupValues[3] }
+                val number = (match.groupValues[1] +
+                    if (decimal.isEmpty()) "" else ".$decimal").toFloatOrNull()
+                if (number != null && !isStandaloneYear(remainder, match.groups[1]!!.range)) {
+                    return number
+                }
+            }
         }
-        return CHAPTER_PREFIX.find(title)?.groupValues?.get(1)?.toFloatOrNull()
-            ?: TRAILING_NUMBER.find(chapterSlug)?.groupValues?.get(1)?.replace(',', '.')?.toFloatOrNull()
+
+        // A one-shot marker is not a filter: numbered one-shots still keep
+        // their actual chapter number. With no usable number, use chapter 1.
+        extractNumber(remainder, allowVolumeOnly = !oneshot)?.let { return it }
+        if (oneshot) return 1f
+
+        val titleIsOneshot = ONESHOT.containsMatchIn(title)
+        extractNumber(title, allowVolumeOnly = !titleIsOneshot)?.let { return it }
+        return if (titleIsOneshot) 1f else null
+    }
+
+    private fun extractNumber(value: String, allowVolumeOnly: Boolean = true): Float? {
+        // Volume markers are deliberately limited to unambiguous labels.
+        // Other numeric prefixes can still denote chapters, but never invent
+        // volume metadata from unknown labels (e.g. tome2, arc2).
+        val volumeRanges = VOLUME_PREFIX.findAll(value)
+            .mapNotNull { it.groups[1]?.range }.toList()
+        val allNumbers = NUMBER_TOKEN.findAll(value).toList()
+        val candidates = allNumbers.filter { match ->
+            val range = match.groups[1]!!.range
+            volumeRanges.none { it == range } && !isStandaloneYear(value, range)
+        }
+        if (candidates.isEmpty()) {
+            // A volume-only entry (v4) must still have a chapter number,
+            // but do not confuse vol2-2024 with chapter 2 or 2024.
+            val only = allNumbers.singleOrNull()
+            return if (allowVolumeOnly && only != null &&
+                volumeRanges.any { it == only.groups[1]!!.range }
+            ) only.value.replace(',', '.').toFloatOrNull() else null
+        }
+
+        // TruyenVi has 3-5 == chapter 3.5. Recognize this for any chapter
+        // prefix, provided both tokens are eligible chapter numbers.
+        val fraction = HYPHEN_FRACTION.findAll(value).lastOrNull { match ->
+            val start = match.groups[1]!!.range.first
+            val end = match.groups[2]!!.range.last
+            candidates.any { it.range.first == start } &&
+                candidates.any { it.range.last == end }
+        }
+        if (fraction != null) {
+            return (fraction.groupValues[1] + "." + fraction.groupValues[2]).toFloatOrNull()
+        }
+
+        // With multiple non-volume numbers, the final one is usually the
+        // chapter number (arc2-episode7 -> 7). Standalone release years have
+        // already been excluded (episode7-2024 -> 7).
+        return candidates.last().value.replace(',', '.').toFloatOrNull()
+    }
+
+    private fun isStandaloneYear(value: String, range: IntRange): Boolean {
+        val year = value.substring(range).toIntOrNull() ?: return false
+        return year in 1900..2099 &&
+            value.getOrNull(range.first - 1)?.isLetterOrDigit() != true &&
+            value.getOrNull(range.last + 1)?.isLetterOrDigit() != true
+    }
+
+    private fun parseVolumeNumber(url: String, parentPath: String, title: String): Int {
+        for (value in listOf(chapterRemainder(url, parentPath), title)) {
+            VOLUME_PREFIX.find(value)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        }
+        return 0
     }
 
     private fun parseUploadDate(value: String?): Long {
@@ -298,13 +367,19 @@ internal class TruyenViParser(context: MangaLoaderContext) :
 
     private companion object {
         val TAG_SLUG = Regex("(?:[a-zA-Z0-9-]|%[A-Fa-f0-9]{2})+")
-        val CHAPTER_PREFIX = Regex(
-            "(?i)(?:chapter|chap|chương|chuong|tập|tap)[\\s._-]*([0-9]+(?:[.,][0-9]+)?)",
+        val VOLUME_PREFIX = Regex(
+            "(?i)(?:^|[\\s._-])(?:volume|vol|v)[\\s._-]*([0-9]+)(?=$|[^\\p{L}\\p{N}])",
         )
-        // Numeric chapter prefix, including the 3-5 = 3.5 case observed in
-        // Jikan Teishi Yuusha's captured list.
+        // This is only a strong hint for numbering, never a requirement for
+        // including a chapter. Unknown specials fall back to list position.
+        val ONESHOT = Regex(
+            "(?i)(?:^|[^\\p{L}\\p{N}])one[\\s._-]*shot(?=$|[^\\p{L}\\p{N}])",
+        )
+        // Numeric chapter at the beginning of the chapter-specific slug.
         val LEADING_NUMBER = Regex("^([0-9]+)(?:[.,]([0-9]+)|-([0-9]))?(?:-|$)")
-        val TRAILING_NUMBER = Regex("(?:^|[-_])([0-9]+(?:[.,][0-9]+)?)$")
+        // Extract numbers without requiring a known chapter prefix.
+        val NUMBER_TOKEN = Regex("(?<![0-9])([0-9]+(?:[.,][0-9]+)?)(?![0-9])")
+        val HYPHEN_FRACTION = Regex("(?<![0-9])([0-9]{1,3})-([0-9])(?=$|[-_])")
         val DATE_PATTERNS = listOf("yyyy-MM-dd'T'HH:mm:ssXXX", "dd-MM-yyyy HH:mm:ss", "dd-MM-yyyy")
     }
 }
